@@ -4,9 +4,9 @@ import numpy as np
 def order_points(pts):
     """
     Takes 4 corner points in any order and returns them
-    as [top-left, top-right, bottom-right, bottom-left]
-    Important for keeping it the right way round
-    DONT CHANGE
+    [top-left, top-right, bottom-right, bottom-left]
+    the perspective transforms
+    needs points in a specific order or the output rotates
     """
     rect = np.zeros((4, 2), dtype="float32")
 
@@ -25,53 +25,56 @@ def order_points(pts):
 
 def find_document_corners(image):
     """
-    Takes image and finds the four corners of the document
-    Returns the 4 corner points if found, None if no document detected
+    Uses brightness thresholding rather than edge detection to find
+    the document. Much more reliable when the background is textured
+    or patterned — works by isolating the bright white page region.
     """
-    # convert to greyscale - changes to one channel intensity rather than rgb
-    grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    h, w = image.shape[:2]
 
-    # Gaussian blur
-    # Kernel size is how many pixels are averaged, SigmaX is blur weight
-    # dont need sigma as blur does not need to be heavy, increase ksize if images catching other sharps
-    blurred = cv2.GaussianBlur(grey, (11, 11), 0)
+    # shrink the image to 20% size
+    # This removes fine noise and speeds up processing significantly
+    # Corner coordinates are scaled back up afterward
+    scale = 0.2
+    small = cv2.resize(image, (int(w * scale), int(h * scale)))
 
-    # Canny edge detection
-    # 75 - edges weaker than this are ignored
-    # 200 - edges stronger than this are always kept
-    # Edges between the two thresholds are kept only if connected to a strong edge
-    edges = cv2.Canny(blurred, 75, 200)
+    # convert to greyscale
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    # find contours,
-    # Contours are curves joining continuous points of same intensity
-    # RETR_LIST retrieves all contours
-    # CHAIN_APPROX_SIMPLE compresses horizontal/vertical segments
+    # threshold to isolate bright white regions
+    # Pixels above 180 brightness become white, everything else black
+    # This immediately separates the white notebook from the dark sofa
+    _, thresh = cv2.threshold(grey, 180, 255, cv2.THRESH_BINARY)
+
+    # morphological close
+    # Fills any small dark gaps inside the white region
+    # (caused by handwriting, ruled lines, or shadows)
+    kernel = np.ones((20, 20), np.uint8)
+    closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=3)
+
+    # find contours on the thresholded image
     contours, _ = cv2.findContours(
-        edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE
+        closed, cv2.RETR_EXTERNAL, cv2.RETR_LIST
     )
 
-    # sort contours by area, keep the 5 largest
-    # The document should be the largest rectangular contour
-    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+    if not contours:
+        return None
 
-    doc_corners = None
+    # take the largest contour — that's the document
+    doc_contour = sorted(contours, key=cv2.contourArea, reverse=True)[0]
+    perimeter = cv2.arcLength(doc_contour, True)
 
-    # find the contour that approximates to 4 points (a quadrilateral)
-    for contour in contours:
-        # Calculate the perimeter of the contour
-        perimeter = cv2.arcLength(contour, True)
+    # approximate to 4 points
+    # 0.03 epsilon is more tolerant than 0.02 — handles curved or
+    # slightly irregular document edges better
+    approx = cv2.approxPolyDP(doc_contour, 0.03 * perimeter, True)
 
-        # Approximate the contour to a simpler polygon
-        # 0.02 * perimeter = how much the approximation can deviate
-        # True means the curve is closed
-        approximation = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+    if len(approx) != 4:
+        return None
 
-        # If the approximated contour has 4 points — it's likely our document
-        if len(approximation) == 4:
-            doc_corners = approximation
-            break
-
-    return doc_corners
+    # scale corners back up to full resolution coordinates
+    corners = (approx.reshape(4, 2) / scale).astype("float32")
+    # Reshape back to match expected format (4, 1, 2)
+    return corners.reshape(4, 1, 2)
 
 
 def warp_perspective(image, corners):
